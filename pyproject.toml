@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "market-data-pipeline"
+version = "0.1.0"
+description = "Real-time crypto market data ingestion, Kafka streaming, TimescaleDB archiving, and FastAPI query service"
+requires-python = ">=3.13"
+
+dependencies = [
+    "aiohttp~=3.12",
+    "aiokafka~=0.12.0",
+    "numpy>=2.0",
+    "scipy>=1.10",
+    "redis[hiredis]>=7.0",
+    "websockets>=15.0",
+    "prometheus_client>=0.20",
+    "structlog>=24.0",
+    "requests>=2.31",
+    "asyncpg>=0.29",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+exclude = ["tests*"]

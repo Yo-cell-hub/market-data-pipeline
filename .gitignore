@@ -1,0 +1,25 @@
+# Secrets & Environments
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env.bak/
+venv.bak/
+
+# Python Cache & Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Data Dumps & Local Workflow Exports
+*.csv
+exported_workflows.json
+n8n_*.json
+
+# OS Specific
+.DS_Store
+Thumbs.db
