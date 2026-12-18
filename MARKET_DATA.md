@@ -1,10 +1,10 @@
-# Market Data (MD) Specification & Symbol Registry
+# Market Data Specification & Symbol Normalization Guide
 
-This document outlines the Market Data architecture, supported symbol definitions, exchange stream routing, and normalization rules for the **market-data-pipeline** project.
+This document defines the market data symbol registry, exchange endpoint routing, normalization rules, and Kafka topic topology for **market-data-pipeline**.
 
 ---
 
-## 1. Supported Symbols & Exchange Specifications
+## 1. Core Instrument Specifications
 
 | Symbol | Alias (.P) | Venue | Type | Tick Size | Step Size | Min Notional | Base Asset | Quote Asset |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -12,70 +12,47 @@ This document outlines the Market Data architecture, supported symbol definition
 | **`SOLUSDT`** | `SOLUSDT.P` | Binance / Bybit | Perp / Spot | `0.01` | `0.01` | 5.0 USDT | SOL | USDT |
 | **`LINKUSDT`** | `LINKUSDT.P` | Binance / Bybit | Perp / Spot | `0.001` | `0.01` | 5.0 USDT | LINK | USDT |
 | **`SUIUSDT`** | `SUIUSDT.P` | Binance / Bybit | Perp / Spot | `0.0001` | `0.1` | 5.0 USDT | SUI | USDT |
-| **`PUMPUSDT`** | **`PUMPUSDT.P`** | **Binance (USD-M)** | **Perpetual** | **`0.000001`** | **`1.0`** | **5.0 USDT** | **PUMP** | **USDT** |
-| **`PUMPUSDT`** | **`PUMPUSDT.P`** | **Binance Spot** | **Spot** | **`0.000001`** | **`1.0`** | **5.0 USDT** | **PUMP** | **USDT** |
-| **`PUMPUSDT`** | **`PUMPUSDT.P`** | **Bybit Linear** | **Perpetual** | **`0.000001`** | **`1.0`** | **5.0 USDT** | **PUMP** | **USDT** |
+
+Instrument metadata and additional pairs are configured in [`src/ai_whale_detector/feeds/exchange.py`](src/ai_whale_detector/feeds/exchange.py) and activated via `REF_SYMBOLS` / `TRADE_SYMBOLS` in [`env/feed.base.env`](env/feed.base.env).
 
 ---
 
-## 2. Binance Stream & Endpoint Mappings for `PUMPUSDT` / `PUMPUSDT.P`
+## 2. Exchange Stream & Endpoint Normalization
 
-Binance natively identifies perpetual contracts as `PUMPUSDT` in uppercase and expects stream parameters in lowercase without suffix. The pipeline automatically strips `.p` / `.P` suffixes to interface seamlessly with Binance:
+Exchange APIs use differing symbol formats (e.g., uppercase perpetual symbols, lowercase WebSocket path parameters, or `.P` chart aliases). The feed adapters normalize symbols automatically at connection and ingestion time (`symbol.lower().removesuffix(".p")`):
 
-| Market Data Type | Exchange Venue | WebSocket Path / Target | Normalization & Stripping |
+| Market Data Type | Exchange Venue | Endpoint / Stream Pattern | Normalization Rule |
 | :--- | :--- | :--- | :--- |
-| **Perpetual Trades** | Binance USD-M | `/market/ws/pumpusdt@aggTrade` | `symbol.lower().removesuffix(".p")` |
-| **Spot Trades** | Binance Spot | `/ws/pumpusdt@aggTrade` | `symbol.lower().removesuffix(".p")` |
-| **Mark Price / Funding** | Binance USD-M | `/ws/pumpusdt@markPrice` | `_normalize_binance_funding` matches both `PUMPUSDT` & `PUMPUSDT.P` |
-| **Liquidations** | Binance USD-M | `/market/ws/!forceOrder@arr` | `allowed_set` includes both `PUMPUSDT` & `PUMPUSDT.P` |
-| **Order Book Depth** | Binance USD-M | `/ws/pumpusdt@depth@100ms` | `_binance_diff_depth_path` strips `.p` |
-| **Spot Book Ticker** | Binance Spot | `/ws/pumpusdt@bookTicker` | `_normalize_symbol` strips `.p` |
-| **Open Interest REST** | Binance USD-M | `https://fapi.binance.com/fapi/v1/openInterest?symbol=PUMPUSDT` | Dynamic poll via `oi_feeder.py` |
+| **Perpetual Trades** | Binance USD-M | `/market/ws/<symbol_lower>@aggTrade` | Strips `.p`/`.P`, lowercases symbol |
+| **Spot Trades** | Binance Spot | `/ws/<symbol_lower>@aggTrade` | Strips `.p`/`.P`, lowercases symbol |
+| **Mark Price / Funding** | Binance USD-M | `/ws/<symbol_lower>@markPrice` | Matches both canonical & `.P` forms |
+| **Liquidations** | Binance USD-M | `/market/ws/!forceOrder@arr` | Filters incoming global stream against normalized allow-list |
+| **Order Book Depth** | Binance USD-M | `/ws/<symbol_lower>@depth@100ms` | Built via `_binance_diff_depth_path()` |
+| **Spot Book Ticker** | Binance Spot | `/ws/<symbol_lower>@bookTicker` | Built via `_normalize_symbol()` |
+| **Linear Trades & Depth** | Bybit v5 | `publicTrade.<SYMBOL>`, `orderbook.<lvl>.<SYMBOL>` | Canonicalizes `.P` suffix to prevent duplicate subscriptions |
+| **Open Interest REST** | Binance USD-M | `https://fapi.binance.com/fapi/v1/openInterest?symbol=<SYMBOL>` | Polled dynamically by `oi_feeder.py` |
 
 ---
 
-## 3. Kafka Topic Topology for `PUMPUSDT`
+## 3. Canonical Kafka Topic Topology
 
-All Kafka topics adhere to normalized lowercase canonical naming conventions:
+All Kafka topics follow lowercase canonical naming conventions keyed by `<venue>:<SYMBOL>`:
 
-- **Perp Trades Topic**: `raw.trades.binance.pumpusdt`
-- **Spot Trades Topic**: `raw.spot_trades.binance.pumpusdt`
-- **Liquidations Feed**: `liquidations.raw` (Key: `binance:PUMPUSDT`)
-- **Funding Rate Events**: `ref.funding` (Key: `binance:PUMPUSDT`)
-- **Open Interest Feed**: `ref.open_interest` (Key: `binance:PUMPUSDT`)
-- **Basis & Orderflow**: `signals.basis_enriched` (Volume threshold: `$50,000` / bucket)
+| Stream | Kafka Topic | Description |
+| :--- | :--- | :--- |
+| **Perpetual Trades** | `raw.trades.<venue>.<symbol_lower>` | Normalized trade ticks (`price`, `qty`, `is_taker_buy`, `timestamp`) |
+| **Spot Trades** | `raw.spot_trades.<venue>.<symbol_lower>` | Normalized spot trade ticks |
+| **Liquidations** | `liquidations.raw` | Normalized forced liquidation events across venues |
+| **Funding Rates** | `ref.funding` | Mark price and funding rate updates |
+| **Open Interest** | `ref.open_interest` | Polled Open Interest snapshots & deltas |
+| **Basis & Orderflow** | `signals.basis_enriched` | Volume-bucketed spot-perp basis and CVD metrics |
 
 ---
 
-## 4. Pipeline Sync & Function Updates
+## 4. Onboarding a New Trading Pair
 
-The following functions and configurations have been synchronized to handle `PUMPUSDT` and its `PUMPUSDT.P` perpetual alias:
+To add a new trading pair across the pipeline:
 
-1. **`src/ai_whale_detector/feeds/exchange.py`**:
-   - `_normalize_symbol(sym)`: Strips trailing `.p` / `.P`.
-   - `_SYMBOL_INSTRUMENT_OVERRIDES`: Defines `tick_size=0.000001`, `step_size=1.0`, `min_notional=5.0`.
-   - `EXCHANGES`: Registered `PUMPUSDT` and `PUMPUSDT.P` across `binance`, `binance_spot`, and `bybit`.
-   - `_assert_supported`, `get_symbol_meta`, `get_stream_plan`: Support transparent lookup with or without `.P`.
-2. **`src/ai_whale_detector/feeds/binance/funding_feed.py`**:
-   - `_normalize_binance_funding`: Normalized symbol comparison allows event match when subscribed as `PUMPUSDT` or `PUMPUSDT.P`.
-3. **`src/ai_whale_detector/feeds/binance/liquidation_feed.py`**:
-   - `_normalize_binance_liquidation`: Clean symbol comparison supports single symbol stream and global stream.
-4. **`src/ai_whale_detector/kafka/producers/liquidations_producer.py`**:
-   - `_run_global_binance`: `allowed_set` includes both canonical and `.P` variations.
-   - `_symbols_env`: Automatically canonicalizes symbols to prevent duplicate Bybit connections.
-5. **`src/ai_whale_detector/kafka/producers/trade_producer.py`**:
-   - `_SYMBOLS`: Defaults to `"BTCUSDT,SOLUSDT,LINKUSDT,SUIUSDT,PUMPUSDT"`.
-   - `_trade_topic` & `_run_binance_stream`: Strips `.p` for valid WebSocket URL construction and Kafka topic naming.
-6. **`src/ai_whale_detector/kafka/producers/spot_trade_producer.py`**:
-   - `_SYMBOLS`: Defaults to `"BTCUSDT,SOLUSDT,LINKUSDT,SUIUSDT,PUMPUSDT"`.
-   - `_spot_trade_topic` & `_run_binance_stream`: Connects to Binance spot websocket with sanitized symbol.
-7. **`src/ai_whale_detector/kafka/services/basis_service.py`**:
-   - `VOLUME_THRESHOLDS`: Added `50,000` USD bucket threshold for `PUMPUSDT` / `PUMPUSDT.P`.
-   - Subscribes to normalized Kafka topics derived from `TRADE_SYMBOLS` / `REF_SYMBOLS`.
-8. **`src/ai_whale_detector/kafka/services/funding_feeder_ws.py`**:
-   - Defaults to `["BTCUSDT", "SOLUSDT", "LINKUSDT", "SUIUSDT", "PUMPUSDT"]` and dynamically reads `REF_SYMBOLS` / `TRADE_SYMBOLS`.
-9. **`env/feed.base.env`**:
-   - Added `REF_SYMBOLS=BTCUSDT,SOLUSDT,LINKUSDT,SUIUSDT,PUMPUSDT`
-   - Added `TRADE_SYMBOLS=BTCUSDT,SOLUSDT,LINKUSDT,SUIUSDT,PUMPUSDT`
-10. **`docker-compose.yml`**:
-   - Synchronized `REF_SYMBOLS` and `TRADE_SYMBOLS` across `funding-feeder`, `trade-producer`, and `spot-trade-producer`.
+1. **Register instrument metadata** in `src/ai_whale_detector/feeds/exchange.py` (`_SYMBOL_INSTRUMENT_OVERRIDES` and `EXCHANGES` symbol maps).
+2. **Add bucket thresholds** (optional) in `src/ai_whale_detector/kafka/services/basis_service.py` (`VOLUME_THRESHOLDS`; falls back to `DEFAULT` if omitted).
+3. **Enable the symbol** in `env/feed.base.env` (`REF_SYMBOLS` and `TRADE_SYMBOLS`) and verify `docker-compose.yml` environment overrides match.

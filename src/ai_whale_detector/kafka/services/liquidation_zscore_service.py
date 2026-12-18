@@ -5,7 +5,6 @@ import os
 import threading
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
@@ -131,7 +130,6 @@ async def main() -> None:
     threshold = float(os.getenv("LIQ_Z_THRESHOLD", "3.5"))
     cooldown_s = float(os.getenv("LIQ_Z_COOLDOWN_S", "5"))
     use_log = os.getenv("LIQ_Z_LOG_SPACE", "0") == "1"
-    min_std = float(os.getenv("LIQ_Z_MIN_STD", "1.0" if use_log else "50000.0"))
     lag_warn_s = float(os.getenv("LIQ_Z_LAG_WARN_S", "5.0"))
     lag_skip_s = float(os.getenv("LIQ_Z_LAG_SKIP_S", "120"))
     _seeked = False

@@ -83,10 +83,10 @@ async def main():
                 data = json.loads(msg.value)
                 venue = data["venue"]
                 symbol = data["symbol"]
-                price = data["price"]
-                qty = data["qty"]
-                is_buy = data["is_taker_buy"]
                 ts = data["timestamp"]
+                for required_key in ("price", "qty", "is_taker_buy"):
+                    if required_key not in data:
+                        raise KeyError(required_key)
                 
                 key = f"{venue}:{symbol}"
                 

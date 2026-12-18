@@ -2,7 +2,6 @@ import asyncio
 import logging
 import os
 import signal
-import sys
 
 import json
 from aiohttp import web

@@ -24,7 +24,6 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 import websockets
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 
 from ai_whale_detector.feeds.exchange import get_stream_plan
 from ai_whale_detector.feeds.binance.liquidation_feed import (
@@ -52,9 +51,6 @@ def _normalize_binance_funding(
         if clean_sym != clean_target:
             return None
 
-        mark_price = float(msg.get("p", 0))
-        index_price = float(msg.get("i", 0))
-        
         # Use the official exchange-provided funding rate
         funding_rate = float(msg.get("r", 0))
             

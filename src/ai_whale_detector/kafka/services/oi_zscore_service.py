@@ -20,8 +20,8 @@ import asyncio
 import math
 import os
 import time
-from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 from aiokafka.errors import ConsumerStoppedError

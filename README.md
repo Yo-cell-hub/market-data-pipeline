@@ -1,5 +1,11 @@
 # market-data-pipeline
 
+[![CI](https://github.com/Yo-cell-hub/market-data-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/Yo-cell-hub/market-data-pipeline/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.13%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)
+![TimescaleDB](https://img.shields.io/badge/TimescaleDB-PostgreSQL_16-FDB515?logo=postgresql&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+
 Real-time multi-exchange cryptocurrency market data ingestion, streaming analytics, TimescaleDB/PostgreSQL archiving, and FastAPI query service.
 
 ---
@@ -54,9 +60,8 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | **Solana** | `SOLUSDT` / `SOLUSDT.P` | `SOLUSDT` | `SOLUSDT` | `SOL` |
 | **Chainlink** | `LINKUSDT` / `LINKUSDT.P` | `LINKUSDT` | `LINKUSDT` | `LINK` |
 | **Sui** | `SUIUSDT` / `SUIUSDT.P` | `SUIUSDT` | `SUIUSDT` | `SUI` |
-| **Pump.fun** | `PUMPUSDT` / `PUMPUSDT.P` | `PUMPUSDT` | `PUMPUSDT` | — |
 
-See [MARKET_DATA.md](MARKET_DATA.md) for exchange endpoint mappings, Kafka topic conventions, and normalization rules.
+Additional symbols can be enabled via `REF_SYMBOLS` and `TRADE_SYMBOLS` in `env/feed.base.env`. See [MARKET_DATA.md](MARKET_DATA.md) for exchange endpoint mappings, Kafka topic conventions, and normalization rules.
 
 ---
 
@@ -77,7 +82,7 @@ See [MARKET_DATA.md](MARKET_DATA.md) for exchange endpoint mappings, Kafka topic
 5. **Monitoring & Alerting (`src/ai_whale_detector/monitoring/`, `n8n` + Telegram)**
    - `docker_monitor.py`: Monitors Docker container events and dispatches crash alerts via webhook.
    - `metrics_bridge.py`: Prometheus metrics exporter.
-   - **Webhook & Telegram Dispatch**: Hardened `n8n` service behind Caddy & Cloudflare Tunnel (`docker-compose.yml`), with programmatic workflow generation in `scripts/generate_docker_n8n.py` (`TELEGRAM_CHAT_ID` configured via `.env`).
+   - **Webhook & Telegram Dispatch**: Hardened `n8n` service behind Cloudflare Tunnel (`docker-compose.yml`), with programmatic workflow generation in `scripts/generate_docker_n8n.py` (`TELEGRAM_CHAT_ID` configured via `.env`).
 
 ---
 

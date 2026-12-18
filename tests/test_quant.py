@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 import unittest
-import math
 from ai_whale_detector.quant.cvd_engine import CVDAccumulator, CVDWindow, SlippageRatioTracker, CVDSnapshot
-from ai_whale_detector.quant.ofi_scanner import OFIState, OFITracker, OFIZScoreTracker, compute_ofi
+from ai_whale_detector.quant.ofi_scanner import OFIState, OFITracker, compute_ofi
 from ai_whale_detector.quant.tick_aggregator import BookAggregator, TradeAggregator
+from ai_whale_detector.quant.regime_filter import StatisticalRegimeFilter
+from ai_whale_detector.quant.atr_tracker import ATRTracker
 
 class TestCVDEngine(unittest.TestCase):
     def test_cvd_accumulator(self):
@@ -160,7 +161,6 @@ class TestTickAggregator(unittest.TestCase):
         self.assertEqual(res.bids, b3)
         self.assertEqual(res.asks, a3)
 
-from ai_whale_detector.quant.regime_filter import StatisticalRegimeFilter
 
 class TestRegimeFilter(unittest.TestCase):
     def test_regime_filter_cold_start(self):
@@ -191,7 +191,6 @@ class TestRegimeFilter(unittest.TestCase):
         self.assertEqual(res.REGIME, "RANGING")
         self.assertTrue(res.efficiency_ratio < 0.55)
 
-from ai_whale_detector.quant.atr_tracker import ATRTracker
 
 class TestATRTracker(unittest.TestCase):
     def test_warmup_phase(self):

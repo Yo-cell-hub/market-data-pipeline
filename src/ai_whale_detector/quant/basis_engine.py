@@ -65,8 +65,10 @@ class BasisEngine:
         else:
             state.perp_price = (state.perp_price * state.perp_count + price) / (state.perp_count + 1)
             state.perp_count += 1
-            if price > state.perp_high: state.perp_high = price
-            if price < state.perp_low: state.perp_low = price
+            if price > state.perp_high:
+                state.perp_high = price
+            if price < state.perp_low:
+                state.perp_low = price
             self.last_perp_price = price
             self.running_perp_cvd += cvd_delta
             state.perp_cvd = self.running_perp_cvd

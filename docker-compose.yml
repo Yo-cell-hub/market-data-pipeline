@@ -135,7 +135,7 @@ services:
       - n8n_data:/home/node/.n8n
     networks: [ whale-net, whale-proxy ]
     logging: *default-logging
-    # Removed ports 5678 to prevent external network bypass of Caddy HTTPS domain matching
+    # Port 5678 is intentionally unpublished; external access routes through cloudflared
     depends_on:
       n8n-postgres:
         condition: service_started
