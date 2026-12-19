@@ -314,14 +314,18 @@ services:
       LOGLEVEL: WARNING
       KAFKA_BOOTSTRAP_SERVERS: kafka1:9092
       KAFKA_BOOTSTRAP_DISABLE_LOCALHOST_FALLBACK: "true"
-      KAFKA_AUTO_OFFSET_RESET: latest
+      # Committed offsets govern normal restarts; earliest avoids gaps for a new consumer group
+      # while TimescaleDB ON CONFLICT DO NOTHING prevents duplicate rows on replay.
+      KAFKA_AUTO_OFFSET_RESET: earliest
       DB_POSTGRESDB_HOST: n8n-postgres
       DB_POSTGRESDB_PORT: "5432"
       DB_POSTGRESDB_DATABASE: n8n
       DB_POSTGRESDB_USER: n8n
       DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD}
       ARCHIVER_GROUP: history-archiver
+      ARCHIVER_DLQ_TOPIC: dlq.archiver
       ARCHIVER_BATCH_SIZE: "100"
+      TIMESCALE_COMPRESS_AFTER_DAYS: "7"
       ARCHIVER_FLUSH_INTERVAL_S: "5.0"
     env_file: [ ./env/feed.base.env ]
     volumes: [ ./:/workspace:rw ]
@@ -482,3 +486,35 @@ services:
     restart: unless-stopped
     depends_on:
       n8n: { condition: service_started }
+
+  data-quality-monitor:
+    image: market-data-pipeline:dev
+    build: *dev-image-build
+    working_dir: /workspace
+    command: ["/opt/venv/bin/python", "-m", "ai_whale_detector.monitoring.data_quality_monitor"]
+    environment:
+      <<: *venv-env
+      LOGLEVEL: INFO
+      DB_POSTGRESDB_HOST: n8n-postgres
+      DB_POSTGRESDB_PORT: "5432"
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: n8n
+      DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD}
+      DQ_CHECK_INTERVAL_S: "60"
+      DQ_OI_STALE_S: "180"
+      DQ_CVD_STALE_S: "600"
+      DQ_LIQ_STALE_S: "1800"
+      DQ_ALERT_COOLDOWN_S: "900"
+      DQ_LOOKBACK_MINUTES: "15"
+      DQ_VENUES: "binance,bybit"
+      DQ_WEBHOOK_URL: "http://n8n:5678/webhook/docker-alerts"
+    env_file: [ ./env/feed.base.env ]
+    volumes: [ ./:/workspace:rw ]
+    networks:
+      whale-net:
+        aliases: ["data-quality-monitor"]
+    logging: *default-logging
+    restart: unless-stopped
+    depends_on:
+      n8n-postgres: { condition: service_started }
+      history-archiver: { condition: service_started }

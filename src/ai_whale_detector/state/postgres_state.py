@@ -24,6 +24,7 @@ class PostgresStateStore:
         self.database = os.getenv("DB_POSTGRESDB_DATABASE", "n8n")
         self.user = os.getenv("DB_POSTGRESDB_USER", "n8n")
         self.password = os.getenv("DB_POSTGRESDB_PASSWORD") or os.getenv("POSTGRES_PASSWORD", "")
+        self.compress_after_days = int(os.getenv("TIMESCALE_COMPRESS_AFTER_DAYS", "7"))
         self.pool: asyncpg.Pool | None = None
 
     async def connect(self) -> None:
@@ -60,6 +61,21 @@ class PostgresStateStore:
             self.pool = None
             log.info("postgres_pool_closed")
 
+    async def _configure_compression(self, conn: Any, table: str) -> None:
+        """Enable TimescaleDB columnar compression and schedule automatic compression policy."""
+        if self.compress_after_days <= 0:
+            return
+        await conn.execute(f"""
+            ALTER TABLE {table} SET (
+                timescaledb.compress,
+                timescaledb.compress_segmentby = 'venue,symbol',
+                timescaledb.compress_orderby = 'timestamp DESC'
+            );
+        """)
+        await conn.execute(
+            f"SELECT add_compression_policy('{table}', INTERVAL '{self.compress_after_days} days', if_not_exists => TRUE);"
+        )
+
     async def initialize_schemas(self) -> None:
         """Create tables and establish TimescaleDB hypertables if they don't exist."""
         await self.connect()
@@ -84,7 +100,9 @@ class PostgresStateStore:
                     oi_delta_pct DOUBLE PRECISION,
                     mark_price DOUBLE PRECISION,
                     ts_exchange_ms BIGINT,
-                    source VARCHAR(32)
+                    source VARCHAR(32),
+                    kafka_partition INTEGER,
+                    kafka_offset BIGINT
                 );
             """)
 
@@ -98,11 +116,27 @@ class PostgresStateStore:
                 );
             """)
 
+            # Idempotent migration for existing tables created before Kafka coordinates were tracked
+            await conn.execute("""
+                ALTER TABLE historical_open_interest
+                    ADD COLUMN IF NOT EXISTS kafka_partition INTEGER,
+                    ADD COLUMN IF NOT EXISTS kafka_offset BIGINT;
+            """)
+
+            # Unique index includes partitioning column `timestamp` as required by TimescaleDB.
+            # Default NULLS DISTINCT preserves legacy rows while deduplicating Kafka redeliveries.
+            await conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_oi_kafka_coord
+                ON historical_open_interest (timestamp, kafka_partition, kafka_offset);
+            """)
+
             # Index for fast window queries (filtering on symbol and sorted by timestamp DESC)
             await conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_oi_symbol_timestamp 
                 ON historical_open_interest (symbol, timestamp DESC);
             """)
+
+            await self._configure_compression(conn, "historical_open_interest")
 
             # 2. Historical Liquidations table
             log.info("postgres_ensuring_liquidations_table")
@@ -116,7 +150,9 @@ class PostgresStateStore:
                     price DOUBLE PRECISION,
                     notional_usd DOUBLE PRECISION,
                     amount_usdt DOUBLE PRECISION,
-                    ts_exchange_ms BIGINT
+                    ts_exchange_ms BIGINT,
+                    kafka_partition INTEGER,
+                    kafka_offset BIGINT
                 );
             """)
 
@@ -130,11 +166,24 @@ class PostgresStateStore:
                 );
             """)
 
+            await conn.execute("""
+                ALTER TABLE historical_liquidations
+                    ADD COLUMN IF NOT EXISTS kafka_partition INTEGER,
+                    ADD COLUMN IF NOT EXISTS kafka_offset BIGINT;
+            """)
+
+            await conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_liq_kafka_coord
+                ON historical_liquidations (timestamp, kafka_partition, kafka_offset);
+            """)
+
             # Index for fast window queries
             await conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_liq_symbol_timestamp 
                 ON historical_liquidations (symbol, timestamp DESC);
             """)
+
+            await self._configure_compression(conn, "historical_liquidations")
 
             # 3. Historical CVD table
             log.info("postgres_ensuring_cvd_table")
@@ -152,7 +201,9 @@ class PostgresStateStore:
                     micro_spot_cvd_delta DOUBLE PRECISION,
                     micro_perp_cvd_delta DOUBLE PRECISION,
                     micro_slippage DOUBLE PRECISION,
-                    slippage_zscore DOUBLE PRECISION
+                    slippage_zscore DOUBLE PRECISION,
+                    kafka_partition INTEGER,
+                    kafka_offset BIGINT
                 );
             """)
 
@@ -166,11 +217,24 @@ class PostgresStateStore:
                 );
             """)
 
+            await conn.execute("""
+                ALTER TABLE historical_cvd
+                    ADD COLUMN IF NOT EXISTS kafka_partition INTEGER,
+                    ADD COLUMN IF NOT EXISTS kafka_offset BIGINT;
+            """)
+
+            await conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_cvd_kafka_coord
+                ON historical_cvd (timestamp, kafka_partition, kafka_offset);
+            """)
+
             # Index for fast window queries
             await conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_cvd_symbol_timestamp 
                 ON historical_cvd (symbol, timestamp DESC);
             """)
+
+            await self._configure_compression(conn, "historical_cvd")
 
             log.info("postgres_timescaledb_schemas_initialized")
 
@@ -186,14 +250,15 @@ class PostgresStateStore:
             INSERT INTO historical_open_interest (
                 timestamp, venue, symbol, market_type, open_interest, 
                 open_interest_usd, oi_delta_usd, oi_delta_pct, mark_price, 
-                ts_exchange_ms, source
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ts_exchange_ms, source, kafka_partition, kafka_offset
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ON CONFLICT (timestamp, kafka_partition, kafka_offset) DO NOTHING
         """
 
         prepared_records = []
         for r in records:
             # Convert float timestamp to tz-aware datetime
-            ts_val = r.get("timestamp") or time.time()
+            ts_val = r.get("timestamp") if r.get("timestamp") is not None else time.time()
             dt = datetime.fromtimestamp(ts_val, tz=timezone.utc)
             
             prepared_records.append((
@@ -207,7 +272,9 @@ class PostgresStateStore:
                 float(r["oi_delta_pct"]) if r.get("oi_delta_pct") is not None else None,
                 float(r["mark_price"]) if r.get("mark_price") is not None else None,
                 int(r["ts_exchange_ms"]) if r.get("ts_exchange_ms") is not None else None,
-                r.get("source", "rest")
+                r.get("source", "rest"),
+                int(r["kafka_partition"]) if r.get("kafka_partition") is not None else None,
+                int(r["kafka_offset"]) if r.get("kafka_offset") is not None else None,
             ))
 
         async with self.pool.acquire() as conn:
@@ -225,13 +292,14 @@ class PostgresStateStore:
         query = """
             INSERT INTO historical_liquidations (
                 timestamp, venue, symbol, side, liquidated_side, price, 
-                notional_usd, amount_usdt, ts_exchange_ms
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                notional_usd, amount_usdt, ts_exchange_ms, kafka_partition, kafka_offset
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (timestamp, kafka_partition, kafka_offset) DO NOTHING
         """
 
         prepared_records = []
         for r in records:
-            ts_val = r.get("timestamp") or time.time()
+            ts_val = r.get("timestamp") if r.get("timestamp") is not None else time.time()
             dt = datetime.fromtimestamp(ts_val, tz=timezone.utc)
             
             # Reconcile price and amount/notional fields
@@ -247,7 +315,9 @@ class PostgresStateStore:
                 float(r["price"]) if r.get("price") is not None else None,
                 float(notional) if notional is not None else None,
                 float(amount) if amount is not None else None,
-                int(r["ts_exchange_ms"]) if r.get("ts_exchange_ms") is not None else None
+                int(r["ts_exchange_ms"]) if r.get("ts_exchange_ms") is not None else None,
+                int(r["kafka_partition"]) if r.get("kafka_partition") is not None else None,
+                int(r["kafka_offset"]) if r.get("kafka_offset") is not None else None,
             ))
 
         async with self.pool.acquire() as conn:
@@ -266,13 +336,19 @@ class PostgresStateStore:
             INSERT INTO historical_cvd (
                 timestamp, venue, symbol, spot_price, perp_price, basis, basis_z,
                 macro_spot_cvd_delta, macro_perp_cvd_delta, 
-                micro_spot_cvd_delta, micro_perp_cvd_delta, micro_slippage, slippage_zscore
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                micro_spot_cvd_delta, micro_perp_cvd_delta, micro_slippage, slippage_zscore,
+                kafka_partition, kafka_offset
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            ON CONFLICT (timestamp, kafka_partition, kafka_offset) DO NOTHING
         """
 
         prepared_records = []
         for r in records:
-            ts_val = r.get("ts_sec") or time.time()
+            ts_val = (
+                r.get("ts_sec")
+                if r.get("ts_sec") is not None
+                else (r.get("timestamp") if r.get("timestamp") is not None else time.time())
+            )
             dt = datetime.fromtimestamp(ts_val, tz=timezone.utc)
             
             prepared_records.append((
@@ -288,7 +364,9 @@ class PostgresStateStore:
                 float(r["micro_spot_cvd_delta"]) if r.get("micro_spot_cvd_delta") is not None else None,
                 float(r["micro_perp_cvd_delta"]) if r.get("micro_perp_cvd_delta") is not None else None,
                 float(r["micro_slippage"]) if r.get("micro_slippage") is not None else None,
-                float(r["slippage_zscore"]) if r.get("slippage_zscore") is not None else None
+                float(r["slippage_zscore"]) if r.get("slippage_zscore") is not None else None,
+                int(r["kafka_partition"]) if r.get("kafka_partition") is not None else None,
+                int(r["kafka_offset"]) if r.get("kafka_offset") is not None else None,
             ))
 
         async with self.pool.acquire() as conn:

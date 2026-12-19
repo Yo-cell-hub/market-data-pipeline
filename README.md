@@ -15,9 +15,9 @@ Real-time multi-exchange cryptocurrency market data ingestion, streaming analyti
 複数の暗号資産取引所（Binance / Bybit / Hyperliquid）からリアルタイムの取引・板情報・清算・建玉（OI）・ファンディングレートを自動収集し、統計指標の算出、PostgreSQL (TimescaleDB) へのバッチ蓄積、FastAPI による API 提供、および Webhook（n8n / Telegram）連携までを一貫して自動化する Python バックエンドパイプラインです。
 
 * **Python 非同期処理・自動化**: `asyncio` + `websockets` + REST ポーリングによる常時データ収集・自動再接続
-* **ストリーミング & DB 蓄積**: Apache Kafka（イベント分離）＋ Redis（状態管理）＋ PostgreSQL / TimescaleDB（`asyncpg` バッチインサート & ハイパーテーブル）
+* **ストリーミング & DB 蓄積**: Apache Kafka（at-least-once コミット & `dlq.archiver`）＋ Redis（状態管理）＋ PostgreSQL / TimescaleDB（`asyncpg` 冪等バッチインサート `ON CONFLICT DO NOTHING`・ハイパーテーブル・自動列圧縮）
 * **API 開発**: FastAPI + Pydantic v2 による読み取り用 API・ヘルスチェック・Swagger UI（`/docs`）
-* **運用・品質管理**: Docker Compose によるマルチコンテナ構成、Prometheus メトリクス、`pytest` ユニットテスト、GitHub Actions CI
+* **運用・品質管理**: Docker Compose マルチコンテナ構成、型付きスキーマ検証、データ鮮度・整合性監視（`data_quality_monitor.py`）、Prometheus メトリクス、`pytest` ユニットテスト、GitHub Actions CI
 
 ---
 
@@ -28,13 +28,25 @@ flowchart LR
     EX["Exchanges (Binance / Bybit / Hyperliquid)"] -->|WebSocket & REST| PROD["Async Producers (Python asyncio)"]
     PROD -->|Normalized Events| KAFKA["Apache Kafka"]
     KAFKA --> QUANT["Quant & Aggregation Services (CVD / OFI / Basis / Z-Score)"]
-    KAFKA --> ARCH["History Archiver (Batch Insert)"]
+    KAFKA --> ARCH["History Archiver (Schema Validation + At-Least-Once)"]
+    ARCH -->|"Invalid / malformed payloads"| DLQ["dlq.archiver (Dead-Letter Queue)"]
     QUANT --> REDIS["Redis (Live State)"]
     QUANT --> N8N["n8n Webhook -> Telegram Alerts"]
-    ARCH --> PG["PostgreSQL / TimescaleDB"]
+    ARCH -->|"ON CONFLICT DO NOTHING"| PG["PostgreSQL / TimescaleDB (Compressed Hypertables)"]
+    PG --> DQ["DataQualityMonitor (Freshness & Validity)"]
+    DQ --> N8N
     PG --> API["FastAPI Service (:8000)"]
     REDIS --> API
 ```
+
+---
+
+## 🛡️ Data Engineering Reliability Guarantees
+
+* **At-Least-Once Kafka Consumption & Stream Isolation (`history_archiver.py`):** Open Interest, Liquidation, and CVD streams flush independently; explicit `{TopicPartition: offset + 1}` commits run *only after* TimescaleDB writes succeed. Failed streams prepend only their own records back for retry, while buffer backpressure pauses polling when Postgres is unavailable. Graceful shutdown flushes and commits before closing Kafka or DB connections.
+* **Idempotent TimescaleDB Writes & Columnar Compression (`postgres_state.py`):** All 3 hypertables track `(kafka_partition, kafka_offset)` with TimescaleDB-compatible unique indexes on `(timestamp, kafka_partition, kafka_offset)` and `ON CONFLICT DO NOTHING`. Automatic compression policies (`compress_segmentby = 'venue,symbol'`, `compress_orderby = 'timestamp DESC'`) compress chunks older than `TIMESCALE_COMPRESS_AFTER_DAYS` (default `7`; verified **~68%–85% disk savings** on live chunks).
+* **Typed Schema Contracts & Dead-Letter Queue (`schemas.py`):** Frozen dataclass validators enforce required fields, finite floats, domain bounds (e.g., `notional_usd > 0`, `mark_price > 0`), canonical casing, and legacy alias reconciliation. Corrupt JSON or contract violations route to `dlq.archiver` with diagnostic metadata instead of disappearing into logs.
+* **Automated Data-Quality & Freshness Monitoring (`data_quality_monitor.py`):** Continuously checks TimescaleDB for missing/stale `(venue, symbol)` feeds, non-positive prices/notionals, and future clock skew, sending cooldown-deduplicated alerts and recovery notifications to n8n.
 
 ---
 
@@ -71,15 +83,17 @@ Additional symbols can be enabled via `REF_SYMBOLS` and `TRADE_SYMBOLS` in `env/
    - `exchange.py`: Master exchange configuration, endpoint validation, stream plans, and symbol metadata.
    - `binance/`, `bybit/`, `hyperliquid/`: Venue-specific WebSocket feeds for trades, mark price/funding, and liquidations.
 2. **Kafka Producers & Services (`src/ai_whale_detector/kafka/`)**
+   - `schemas.py`: Typed dataclass contracts (`OpenInterestRecord`, `LiquidationRecord`, `CvdBasisRecord`) and `DLQEnvelope` for `dlq.archiver`.
    - `producers/`: Async WebSocket-to-Kafka producers (`trade_producer.py`, `spot_trade_producer.py`, `liquidations_producer.py`).
-   - `services/history_archiver.py`: Buffered batch archiver persisting Kafka streams into TimescaleDB hypertables.
+   - `services/history_archiver.py`: Schema-validated, at-least-once batch archiver with per-stream failure isolation, DLQ routing, and backpressure.
    - `services/`: Real-time quant processors (`basis_service.py`, `oi_feeder.py`, `oi_zscore_service.py`, `funding_feeder_ws.py`, etc.).
 3. **Quant & State Modules (`src/ai_whale_detector/quant/`, `state/`)**
    - `tick_aggregator.py`, `basis_engine.py`, `cvd_engine.py`, `ofi_scanner.py`, `atr_tracker.py`, `regime_filter.py`.
-   - `postgres_state.py`: `asyncpg` connection pool, TimescaleDB hypertable DDL, batch inserts, and parameterized read queries.
+   - `postgres_state.py`: `asyncpg` connection pool, TimescaleDB hypertable DDL, Kafka coordinate unique indexes, columnar compression policies, idempotent batch inserts, and parameterized read queries.
 4. **FastAPI Query Service (`src/ai_whale_detector/api/app.py`)**
    - Typed REST endpoints backed by `PostgresStateStore` and async Redis.
 5. **Monitoring & Alerting (`src/ai_whale_detector/monitoring/`, `n8n` + Telegram)**
+   - `data_quality_monitor.py`: Periodic TimescaleDB freshness and data-validity watchdog with alert cooldowns and recovery notifications.
    - `docker_monitor.py`: Monitors Docker container events and dispatches crash alerts via webhook.
    - `metrics_bridge.py`: Prometheus metrics exporter.
    - **Webhook & Telegram Dispatch**: Hardened `n8n` service behind Cloudflare Tunnel (`docker-compose.yml`), with programmatic workflow generation in `scripts/generate_docker_n8n.py` (`TELEGRAM_CHAT_ID` configured via `.env`).
