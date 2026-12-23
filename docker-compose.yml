@@ -43,7 +43,7 @@ services:
     restart: unless-stopped
     # Appended AOF for durable window tracking state preservation during unexpected hot reloads
     command: ["redis-server", "--save", "3600", "1", "--save", "300", "100", "--appendonly", "yes", "--loglevel", "warning"]
-    ports: ["6379:6379"]
+    ports: ["${BIND_ADDR:-127.0.0.1}:6379:6379"]
     volumes:
       - redis_data:/data
     networks: [ whale-net ]
@@ -53,7 +53,7 @@ services:
     image: apache/kafka:3.9.0
     container_name: kafka1
     restart: unless-stopped
-    ports: ["9092:9092"]
+    ports: ["${BIND_ADDR:-127.0.0.1}:9092:9092"]
     environment:
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_NODE_ID: 1
@@ -445,7 +445,7 @@ services:
     build: *dev-image-build
     working_dir: /workspace
     command: ["/opt/venv/bin/uvicorn", "ai_whale_detector.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
-    ports: ["8000:8000"]
+    ports: ["${BIND_ADDR:-127.0.0.1}:8000:8000"]
     environment:
       <<: *venv-env
       LOGLEVEL: INFO
@@ -466,6 +466,7 @@ services:
       n8n-postgres: { condition: service_started }
       redis: { condition: service_started }
 
+  # Local/trusted host only: mounting docker.sock grants host-equivalent Docker API privileges.
   docker-monitor:
     image: market-data-pipeline:dev
     user: root
